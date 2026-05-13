@@ -9,6 +9,7 @@
 # For inquiries contact  george.drettakis@inria.fr
 #
 
+import wandb
 import os
 import torch
 from random import randint
@@ -22,6 +23,7 @@ from tqdm import tqdm
 from utils.image_utils import psnr
 from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
+from utils.adp_utils import compute_errormap_adpsplit, sampling_cameras
 try:
     from torch.utils.tensorboard import SummaryWriter
     TENSORBOARD_FOUND = True
@@ -40,7 +42,7 @@ try:
 except:
     SPARSE_ADAM_AVAILABLE = False
 
-def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from):
+def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, wandb=None):
 
     if not SPARSE_ADAM_AVAILABLE and opt.optimizer_type == "sparse_adam":
         sys.exit(f"Trying to use sparse adam but it is not installed, please install the correct rasterizer using pip install [3dgs_accel].")
@@ -59,6 +61,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     iter_start = torch.cuda.Event(enable_timing = True)
     iter_end = torch.cuda.Event(enable_timing = True)
+
+    # record time
+    optim_start = torch.cuda.Event(enable_timing=True)
+    optim_end = torch.cuda.Event(enable_timing=True)
+    total_time = 0.0
+    mem_peak_max_gb = 0.0
 
     use_sparse_adam = opt.optimizer_type == "sparse_adam" and SPARSE_ADAM_AVAILABLE 
     depth_l1_weight = get_expon_lr_func(opt.depth_l1_weight_init, opt.depth_l1_weight_final, max_steps=opt.iterations)
@@ -86,6 +94,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             except Exception as e:
                 network_gui.conn = None
 
+        torch.cuda.reset_peak_memory_stats()
         iter_start.record()
 
         gaussians.update_learning_rate(iteration)
@@ -155,10 +164,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 progress_bar.close()
 
             # Log and save
-            training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp), dataset.train_test_exp)
+            # training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp), dataset.train_test_exp)
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
+
+            optim_start.record()
 
             # Densification
             if iteration < opt.densify_until_iter:
@@ -168,7 +179,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii)
+                    error_stat = None
+                    if opt.use_adpsplit:
+                        vp_stack = scene.getTrainCameras().copy()
+                        _camlist = sampling_cameras(vp_stack, num_cams=opt.num_cams)
+                        error_stat = compute_errormap_adpsplit(_camlist, gaussians, pipe, bg, opt)
+                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii, args=opt, error_stat=error_stat)
                 
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
                     gaussians.reset_opacity()
@@ -185,9 +201,37 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     gaussians.optimizer.step()
                     gaussians.optimizer.zero_grad(set_to_none = True)
 
+            # record time
+            optim_end.record()
+            torch.cuda.synchronize()
+            iter_time = iter_start.elapsed_time(iter_end)
+            optim_time = optim_start.elapsed_time(optim_end)
+            total_time += (iter_time + optim_time) / 1e3
+
+            mem_peak_max_gb = max(mem_peak_max_gb, torch.cuda.max_memory_allocated())
+            if wandb and iteration % 100 == 0:
+                wandb.log({
+                    "time/total": total_time,
+                    "gauss/total": gaussians.get_xyz.shape[0],
+                    "total_train_time": total_time,
+                    "mem_peak_gb": torch.cuda.max_memory_allocated() / 1024**3,
+                    "mem_peak_max_gb": mem_peak_max_gb / 1024**3,
+                }, step=iteration)
+
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
                 torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+
+    if wandb:
+        wandb.log({
+            "time/total": total_time,
+            "gauss/total": gaussians.get_xyz.shape[0],
+            "total_train_time": total_time,
+            "mem_peak_gb": torch.cuda.max_memory_allocated() / 1024**3,
+            "mem_peak_max_gb": mem_peak_max_gb / 1024**3,
+        })
+        wandb.finish()
+
 
 def prepare_output_and_logger(args):    
     if not args.model_path:
@@ -270,16 +314,22 @@ if __name__ == "__main__":
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
     
+    wandb.init(project="AdpSplit-benchmark", config=vars(args), name='-'.join(args.model_path.split('/')) if args.model_path else None)
+    if not wandb.run.disabled:
+        os.makedirs(args.model_path, exist_ok=True)
+        with open(os.path.join(args.model_path, "wandb_run_id.txt"), 'w') as f:
+            f.write(wandb.run.id)
+
     print("Optimizing " + args.model_path)
 
     # Initialize system state (RNG)
     safe_state(args.quiet)
 
     # Start GUI server, configure and run training
-    if not args.disable_viewer:
-        network_gui.init(args.ip, args.port)
+    # if not args.disable_viewer:
+    #     network_gui.init(args.ip, args.port)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
-    training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from)
+    training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from, wandb=wandb)
 
     # All done
     print("\nTraining complete.")

@@ -1,20 +1,28 @@
-name: gaussian_splatting
+name: AdpSplit
 channels:
-  - pytorch
+  - nvidia/label/cuda-12.4.1
   - conda-forge
   - defaults
 dependencies:
-  - cudatoolkit=11.6
+  - python=3.10
+  - pip>=23.0
+  - cuda-toolkit
+  - gxx_linux-64=12
   - plyfile
-  - python=3.7.13
-  - pip=22.3.1
-  - pytorch=1.12.1
-  - torchaudio=0.12.1
-  - torchvision=0.13.1
   - tqdm
   - pip:
-    - submodules/diff-gaussian-rasterization
-    - submodules/simple-knn
-    - submodules/fused-ssim
+    - --extra-index-url https://download.pytorch.org/whl/cu124
+    - torch==2.6.0
+    - torchvision==0.21.0
+    - torchaudio==2.6.0
+    - cupy-cuda12x
+    - cucim
+    - wandb
+    - scipy
+    - kornia
+    - matplotlib
+    # - submodules/diff-gaussian-rasterization
+    # - submodules/simple-knn
+    # - submodules/fused-ssim
     - opencv-python
     - joblib

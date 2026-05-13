@@ -21,6 +21,7 @@ from utils.sh_utils import RGB2SH
 from simple_knn._C import distCUDA2
 from utils.graphics_utils import BasicPointCloud
 from utils.general_utils import strip_symmetric, build_scaling_rotation
+from utils.adp_utils import compute_cc_per_gaussian, compute_adp_children
 
 try:
     from diff_gaussian_rasterization import SparseGaussianAdam
@@ -432,6 +433,105 @@ class GaussianModel:
         prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
         self.prune_points(prune_filter)
 
+    def densify_and_split_adpsplit(self, grads, grad_threshold, scene_extent, N=2, args=None, error_stat=None):
+        n_init_points = self.get_xyz.shape[0]
+        # Extract points that satisfy the gradient condition
+        padded_grad = torch.zeros((n_init_points), device="cuda")
+        padded_grad[:grads.shape[0]] = grads.squeeze()
+        selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
+        selected_pts_mask = torch.logical_and(selected_pts_mask,
+                                              torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
+
+        metric_maps, dominant_idx_maps_list, sampled_cams, l1_norm_maps = error_stat
+        split_indices = selected_pts_mask.nonzero(as_tuple=True)[0]
+        cc_info = compute_cc_per_gaussian(
+            self, split_indices, metric_maps, l1_norm_maps, sampled_cams, args,
+            dominant_idx_maps_list=dominant_idx_maps_list)
+        if cc_info is None:
+            print("No cc detected, fall back to original split.")
+            return self.densify_and_split(grads, grad_threshold, scene_extent)
+        child_info = compute_adp_children(
+            self, split_indices, metric_maps, sampled_cams, args,
+            dominant_idx_maps_list=dominant_idx_maps_list, cc_info=cc_info)
+
+        adp_mu    = child_info["mu"]
+        adp_color = child_info["color"]
+        adp_rot   = child_info["rot"]
+        adp_scale = child_info["scale"]
+        K_list    = child_info["K"]
+        zero_view_global_mask = child_info["zero_view_mask"]
+        zero_K_global_mask    = child_info["zero_K_mask"]
+
+        zv = torch.zeros(n_init_points, dtype=torch.bool, device='cuda')
+        if zero_view_global_mask is not None:
+            zv[:zero_view_global_mask.shape[0]] |= zero_view_global_mask
+        zk = torch.zeros(n_init_points, dtype=torch.bool, device='cuda')
+        if zero_K_global_mask is not None:
+            zk[:zero_K_global_mask.shape[0]] |= zero_K_global_mask
+
+        # adpsplit
+        #   Group A (zero_view | zero_K)  -> vanilla 2N children.
+        #   Group B (CC-eligible)         -> split children + parent copy.
+        #   Group C (~zero_view & zero_K) -> parent copy.
+        van_mask  = selected_pts_mask & (zv | zk)
+        adp_mask  = selected_pts_mask & ~zv & ~zk
+        copy_mask = selected_pts_mask & ~zv & zk
+
+        # Group A
+        xyz_list, scaling_list, rotation_list = [], [], []
+        fdc_list, frest_list, opacity_list, radii_list = [], [], [], []
+        n_child = 0
+        if van_mask.any():
+            stds = self.get_scaling[van_mask].repeat(N, 1)
+            means = torch.zeros((stds.size(0), 3), device="cuda")
+            samples = torch.normal(mean=means, std=stds)
+            rots = build_rotation(self._rotation[van_mask]).repeat(N, 1, 1)
+            xyz_list.append(torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyz[van_mask].repeat(N, 1))
+            scaling_list.append(self.scaling_inverse_activation(self.get_scaling[van_mask].repeat(N, 1) / (0.8 * N)))
+            rotation_list.append(self._rotation[van_mask].repeat(N, 1))
+            fdc_list.append(self._features_dc[van_mask].repeat(N, 1, 1))
+            frest_list.append(self._features_rest[van_mask].repeat(N, 1, 1))
+            opacity_list.append(self._opacity[van_mask].repeat(N, 1))
+            radii_list.append(self.tmp_radii[van_mask].repeat(N))
+            n_child += N * int(van_mask.sum().item())
+
+        # Group B
+        if adp_mask.any():
+            n_g = int(K_list.sum().item())
+            opacity_p = self.opacity_activation(self._opacity[adp_mask]) / (K_list.float() + 1.0).unsqueeze(-1)
+            xyz_list      += [self._xyz[adp_mask],           adp_mu]
+            scaling_list  += [self._scaling[adp_mask],       self.scaling_inverse_activation(adp_scale)]
+            rotation_list += [self._rotation[adp_mask],      adp_rot]
+            fdc_list      += [self._features_dc[adp_mask],   RGB2SH(adp_color).unsqueeze(1)]
+            frest_list    += [self._features_rest[adp_mask], torch.zeros((n_g,) + self._features_rest.shape[1:], dtype=self._features_rest.dtype, device="cuda")]
+            opacity_list  += [inverse_sigmoid(opacity_p.clamp(1e-6, 1 - 1e-6)), self._opacity[adp_mask].repeat_interleave(K_list, dim=0)]
+            radii_list    += [self.tmp_radii[adp_mask],      self.tmp_radii[adp_mask].repeat_interleave(K_list)]
+            n_child += n_g + int(adp_mask.sum().item())
+
+        # Group C
+        if copy_mask.any():
+            xyz_list.append(self._xyz[copy_mask])
+            scaling_list.append(self._scaling[copy_mask])
+            rotation_list.append(self._rotation[copy_mask])
+            fdc_list.append(self._features_dc[copy_mask])
+            frest_list.append(self._features_rest[copy_mask])
+            opacity_list.append(self._opacity[copy_mask])
+            radii_list.append(self.tmp_radii[copy_mask])
+            n_child += int(copy_mask.sum().item())
+
+        new_xyz           = torch.cat(xyz_list,      dim=0)
+        new_scaling       = torch.cat(scaling_list,  dim=0)
+        new_rotation      = torch.cat(rotation_list, dim=0)
+        new_features_dc   = torch.cat(fdc_list,      dim=0)
+        new_features_rest = torch.cat(frest_list,    dim=0)
+        new_opacity       = torch.cat(opacity_list,  dim=0)
+        new_tmp_radii     = torch.cat(radii_list,    dim=0)
+
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_tmp_radii)
+
+        prune_filter = torch.cat((selected_pts_mask, torch.zeros(n_child, device="cuda", dtype=bool)))
+        self.prune_points(prune_filter)
+
     def densify_and_clone(self, grads, grad_threshold, scene_extent):
         # Extract points that satisfy the gradient condition
         selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
@@ -449,13 +549,16 @@ class GaussianModel:
 
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii)
 
-    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii):
+    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii, args, error_stat=None):
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
 
         self.tmp_radii = radii
         self.densify_and_clone(grads, max_grad, extent)
-        self.densify_and_split(grads, max_grad, extent)
+        if args.use_adpsplit:
+            self.densify_and_split_adpsplit(grads, max_grad, extent, N=args.n_split_child, args=args, error_stat=error_stat)
+        else:
+            self.densify_and_split(grads, max_grad, extent)
 
         prune_mask = (self.get_opacity < min_opacity).squeeze()
         if max_screen_size:

@@ -97,6 +97,20 @@ class OptimizationParams(ParamGroup):
         self.depth_l1_weight_final = 0.01
         self.random_background = False
         self.optimizer_type = "default"
+        self.n_split_child = 2
+
+        # AdpSplit parameters
+        self.mult = 0.5
+        self.loss_thresh = 0.1
+        self.use_adpsplit = False
+        self.num_cams = 10
+        self.dominant_rank = 1
+        self.l_levels = 3
+        self.error_erode = 2
+        self.minimum_pixels = 5
+        self.merge_dist_thresh = 2.0
+        self.merge_color_thresh = 0.15
+        self.max_child_K = 9
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):
